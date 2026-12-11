@@ -149,6 +149,13 @@ class NimoClient(private val context: Context, private val listener: NimoListene
     var state = LinkState.DISCONNECTED
         private set
     private var wantConnected = false
+    /** 用户点了断开（或交给官方 app）。为 true 时断开回调不再自动重连。 */
+    private var userDrop = false
+    /** 告别画面已经写完，可以断开蓝牙。 */
+    private var dropAfterWrites = false
+    private var dropFinished = false
+    /** 这条连接曾经握手完成。断掉时如果经典蓝牙还在，要请系统一起断开，眼镜才会提示。 */
+    private var linkHeld = false
     private var twsConnected = false
     /** 我们当前打开的眼镜页面（appId），null 表示没有。 */
     private var enteredApp: Int? = null
@@ -253,36 +260,67 @@ class NimoClient(private val context: Context, private val listener: NimoListene
     /** 丢掉还没发出去的画面。只为通知重连时用，免得一连上就把上次的看板又打开。 */
     fun clearPending() { pending = null }
 
-    /** displayOff：断开前先把息屏设成这个值。null = 不额外改。 */
-    fun disconnect(displayOff: Boolean? = null) {
+    /**
+     * 断开。以前是立刻 close()：本地这条 GATT 没了，经典蓝牙常常还连着，
+     * 眼镜不认为蓝牙断开，所以没有任何提示，无线电也停不下来。
+     * 现在先亮屏弹出「已断开」，等断开回调（或超时）后再 close()，并请系统把蓝牙配置一并断开。
+     * displayOff 不再在断开前关屏：关着屏时这个提示看不见。
+     */
+    fun disconnect(displayOff: Boolean? = null, announce: Boolean = true) {
+        if (userDrop) return
         wantConnected = false
+        userDrop = true
+        dropFinished = false
+        dropAfterWrites = false
         main.removeCallbacksAndMessages(null)
-        if (displayOff != null && state == LinkState.READY) {
-            writeRaw(NimoFrameCodec.encodeFrame(NimoProtocol.CMD_SET_PARAMETER, NimoProtocol.SET_DISPLAY_OFF, byteArrayOf(if (displayOff) 1 else 0), needsAck = false))
-            reportDisplayOff(displayOff)
-        } else if (state == LinkState.READY && (blanked || darkHome)) {
-            blanked = false; darkHome = false
-            writeRaw(NimoFrameCodec.encodeFrame(NimoProtocol.CMD_SET_PARAMETER, NimoProtocol.SET_DISPLAY_OFF, byteArrayOf(0), needsAck = false))
-            reportDisplayOff(false)
+        val live = state == LinkState.READY && gatt != null && tx != null
+        if (live && !announce) {
+            log("断开蓝牙")
+            beginRadioDrop()
+            return
         }
-        val app = enteredApp
-        if (state == LinkState.READY && app != null) {
-            // 退出我们打开的页面，眼镜回到原来的界面（尽力而为，不等回应）
-            writeRaw(NimoFrameCodec.encodeFrame(
-                NimoProtocol.CMD_CONTROL_INSTRUCTION, NimoProtocol.CTRL_QUIT_APP,
-                byteArrayOf(app.toByte()), needsAck = false))
+        if (!live) {
+            val g = gatt
+            if (g != null) {
+                log("断开：连接还没完成，正在断开蓝牙")
+                main.postDelayed(radioDropTimeout, 1_500)
+                if (runCatching { g.disconnect() }.isFailure) finishUserDrop()
+            } else finishUserDrop()
+            return
         }
-        val g = gatt
-        gatt = null
-        resetSession()
-        try { g?.disconnect() } catch (_: Exception) {}
-        try { g?.close() } catch (_: Exception) {}
-        setState(LinkState.DISCONNECTED)
+        if (displayOff == true) log("断开前不关屏，先显示「已断开」")
+        log("断开：眼镜上先显示「已断开」，再断开蓝牙")
+        pending = null
+        writeQueue.clear()
+        gattOps.clear()
+        writeInFlight = false
+        blanked = false
+        darkHome = false
+        writeQueue.addLast(NimoFrameCodec.encodeFrame(
+            NimoProtocol.CMD_SET_PARAMETER, NimoProtocol.SET_DISPLAY_OFF, byteArrayOf(0), needsAck = false))
+        reportDisplayOff(false)
+        drainWrites()
+        main.postDelayed({
+            if (dropFinished || gatt == null) { finishUserDrop(); return@postDelayed }
+            writeQueue.addLast(notificationFrame("NimoGo", "已断开", needsAck = false))
+            popupsSent++
+            enteredApp?.let { app ->
+                writeQueue.addLast(NimoFrameCodec.encodeFrame(
+                    NimoProtocol.CMD_CONTROL_INSTRUCTION, NimoProtocol.CTRL_QUIT_APP,
+                    byteArrayOf(app.toByte()), needsAck = false))
+                enteredApp = null
+            }
+            dropAfterWrites = true
+            drainWrites()
+            kickDropIfIdle()
+        }, 500)
+        main.postDelayed(radioDropTimeout, 4_500)
     }
 
     /** 在眼镜上显示一整页文字（覆盖上一页）。未就绪时暂存，握手完成后自动发出。 */
     /** meta：提词器正文头里的 a、b、c（眼镜左上角的进度，见 PrompterMeta）；null = 都填 0。 */
     fun showText(text: String, status: String? = null, meta: LongArray? = null) {
+        if (userDrop) return
         pending = Content.Text(text.ifEmpty { " " }, status, meta)
         if (state == LinkState.READY) flush()
     }
@@ -292,6 +330,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
      * 格式来自 MentraOS 驱动，实机验证过。
      */
     fun showImage(packed2bpp: ByteArray, width: Int, height: Int) {
+        if (userDrop) return
         pending = Content.Image(packed2bpp, width, height)
         if (state == LinkState.READY) flush()
     }
@@ -312,9 +351,13 @@ class NimoClient(private val context: Context, private val listener: NimoListene
      *   编号表见 NotifyIcons；不认识的 app 发 OTHER。
      */
     fun sendNotification(title: String, content: String, appId: Int = NotifyIcons.OTHER) {
-        if (state != LinkState.READY) return
+        if (userDrop || state != LinkState.READY) return
         lightHome()          // 关着屏时眼镜自带的弹窗看不到
         popupsSent++
+        sendFrame(notificationFrame(title, content, appId))
+    }
+
+    private fun notificationFrame(title: String, content: String, appId: Int = NotifyIcons.OTHER, needsAck: Boolean = true): ByteArray {
         val payload = ByteArray(319)
         payload[0] = appId.coerceIn(0, 255).toByte()
         utf8Into(payload, 1, title, 51)
@@ -322,7 +365,8 @@ class NimoClient(private val context: Context, private val listener: NimoListene
         val clen = utf8Into(payload, 63, content, 256)
         payload[61] = (clen and 0xFF).toByte()
         payload[62] = ((clen shr 8) and 0xFF).toByte()
-        sendFrame(NimoFrameCodec.encodeFrame(NimoProtocol.CMD_CONTROL_NOTIFICATION, NimoProtocol.NOTIFICATION_SEND, payload))
+        return NimoFrameCodec.encodeFrame(
+            NimoProtocol.CMD_CONTROL_NOTIFICATION, NimoProtocol.NOTIFICATION_SEND, payload, needsAck = needsAck)
     }
 
     /** 写入 UTF-8，超长时在字符边界截断；返回写入的字节数。 */
@@ -339,6 +383,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
 
     /** 退出我们打开的眼镜页面，眼镜回到官方主界面（"收起显示"）。 */
     fun quitCurrent(flash: Boolean = false) {
+        if (userDrop) return
         pending = null
         val app = enteredApp ?: return
         sendFrame(NimoFrameCodec.encodeFrame(NimoProtocol.CMD_CONTROL_INSTRUCTION, NimoProtocol.CTRL_QUIT_APP, byteArrayOf(app.toByte())))
@@ -426,7 +471,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
 
     /** 临时关屏 / 开屏（萤读自己的抬头显示用），和用户的"息屏模式"开关分开记。 */
     fun screenOff(off: Boolean) {
-        if (state != LinkState.READY) return
+        if (userDrop || state != LinkState.READY) return
         if (!off) darkHome = false
         sendFrame(NimoFrameCodec.encodeFrame(NimoProtocol.CMD_SET_PARAMETER, NimoProtocol.SET_DISPLAY_OFF, byteArrayOf(if (off) 1 else 0)))
         reportDisplayOff(off)
@@ -437,7 +482,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
      * 从收到"抬头"到指令写出去、到眼镜确认，各多少毫秒（排查"抬头后两三秒才亮"用）。
      */
     fun screenOnUrgent() {
-        if (state != LinkState.READY || tx == null) return
+        if (userDrop || state != LinkState.READY || tx == null) return
         darkHome = false
         val headAt = lastHeadAt
         val t0 = android.os.SystemClock.uptimeMillis()
@@ -460,7 +505,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
      * 开屏后马上发也可能赶在屏幕亮起之前被丢掉（v3.7 实测时好时坏）。
      */
     fun screenOnThen(then: () -> Unit) {
-        if (state != LinkState.READY) return
+        if (userDrop || state != LinkState.READY) return
         screenOnRequests++
         var done = false
         val go = Runnable { if (!done) { done = true; then() } }
@@ -485,7 +530,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
 
     /** 设置眼镜的开关项（抬头显示 0x0D、息屏模式 0x0F、自动亮度 0x0E），成功后回报新状态。 */
     fun setGlassesSetting(key: Int, on: Boolean) {
-        if (state != LinkState.READY) return
+        if (userDrop || state != LinkState.READY) return
         // 手动关掉息屏：萤读自己的关屏回主界面也一起结束（不再等 12 秒后松开）
         if (key == NimoProtocol.SET_DISPLAY_OFF && !on) { darkHome = false; main.removeCallbacks(releaseDark) }
         sendAwaitingAck(NimoProtocol.CMD_SET_PARAMETER, key, byteArrayOf(if (on) 1 else 0)) { ok ->
@@ -544,6 +589,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
             noAnswer = 0
             main.removeCallbacks(reconnectRun)
             main.removeCallbacks(connectTimeout)
+            releaseClassicLink()
             noteQuiet()
             return
         }
@@ -582,6 +628,63 @@ class NimoClient(private val context: Context, private val listener: NimoListene
     private var failedAttempts = 0
     private val reconnectRun = Runnable { if (wantConnected && gatt == null) openGatt() }
 
+    private val radioDropTimeout = Runnable {
+        if (dropFinished) return@Runnable
+        log("断开蓝牙超时，直接关掉本地连接")
+        finishUserDrop()
+    }
+
+    /** 告别数据发完：只 disconnect，等回调或 1.5 秒后再 close，避免立刻 close 把断开指令取消。 */
+    private fun beginRadioDrop() {
+        if (dropFinished) return
+        val g = gatt ?: run { finishUserDrop(); return }
+        log("正在断开蓝牙")
+        main.removeCallbacks(radioDropTimeout)
+        main.postDelayed(radioDropTimeout, 1_500)
+        if (runCatching { g.disconnect() }.isFailure) finishUserDrop()
+    }
+
+    private fun kickDropIfIdle() {
+        if (!dropAfterWrites || writeInFlight || writeQueue.isNotEmpty() || gattOps.isNotEmpty()) return
+        dropAfterWrites = false
+        beginRadioDrop()
+    }
+
+    private fun finishUserDrop() {
+        if (dropFinished) return
+        dropFinished = true
+        userDrop = false
+        dropAfterWrites = false
+        main.removeCallbacksAndMessages(null)
+        val g = gatt
+        gatt = null
+        resetSession()
+        try { g?.close() } catch (_: Exception) {}
+        setState(LinkState.DISCONNECTED)
+        releaseClassicLink()
+    }
+
+    /**
+     * GATT 关掉之后，有的手机仍把眼镜留在经典蓝牙的已连接里，眼镜就不显示断开。
+     * disconnectAllEnabledProfiles 在部分系统上要特权，失败就只记一笔。
+     */
+    private fun releaseClassicLink() {
+        if (!linkHeld) return
+        val d = device ?: return
+        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter ?: return
+        val result = runCatching {
+            val m = adapter.javaClass.getMethod("disconnectAllEnabledProfiles", BluetoothDevice::class.java)
+            m.invoke(adapter, d) as? Boolean ?: false
+        }
+        val ok = result.getOrNull() == true
+        if (ok) linkHeld = false
+        log(when {
+            ok -> "蓝牙已断开，眼镜会显示断开提示"
+            result.isFailure -> "系统没有允许直接断开蓝牙（${result.exceptionOrNull()?.javaClass?.simpleName}）"
+            else -> "系统没有把蓝牙断开"
+        })
+    }
+
     private fun scheduleReconnect() {
         if (!wantConnected) return
         failedAttempts++
@@ -594,6 +697,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
             noAnswer = 0
             main.removeCallbacks(reconnectRun)
             main.removeCallbacks(connectTimeout)
+            releaseClassicLink()
             noteQuiet()
             return
         }
@@ -626,7 +730,14 @@ class NimoClient(private val context: Context, private val listener: NimoListene
                     // 不主动申请大 MTU：部分 Nimo 固件会因此报错并反复重连
                     g.discoverServices()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    if (userDrop) {
+                        if (g != gatt) return@post
+                        log("蓝牙已断开 status=$status")
+                        finishUserDrop()
+                        return@post
+                    }
                     val neverUp = state == LinkState.CONNECTING
+                    val wasReady = state == LinkState.READY
                     val age = android.os.SystemClock.uptimeMillis() - connectStartedAt
                     // 有的手机会在 connectGatt 刚返回时先报一次「已断开」（status 0 或 133）。
                     // 这时把连接关掉，后台的这次就永远连不上，只能等用户打开 app。
@@ -640,6 +751,8 @@ class NimoClient(private val context: Context, private val listener: NimoListene
                     gatt = null
                     resetSession()
                     setState(LinkState.DISCONNECTED)
+                    // GATT 没了但经典蓝牙还在时，眼镜没有任何提示，无线电也不睡。请系统把这条蓝牙断开。
+                    if (wasReady) releaseClassicLink()
                     if (neverUp) markNoAnswer() else scheduleReconnect()
                 }
             }
@@ -789,6 +902,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
             sendFrame(NimoFrameCodec.encodeFrame(NimoProtocol.CMD_SET_PARAMETER, NimoProtocol.SET_DISPLAY_OFF, byteArrayOf(0)))
             reportDisplayOff(false)
         }
+        linkHeld = true
         setState(LinkState.READY)
         // 握手时只校了连着的那一边；隔 2 秒再校一次，让另一条镜腿也跟上（两边要一致）。
         main.removeCallbacks(timeRecheck)
@@ -825,6 +939,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
     private fun flushText() = flush()
 
     private fun flush() {
+        if (userDrop) return
         val c = pending ?: return
         // 上一屏的数据还在发送队列里：先不发，等队列清空后只发最新的一份（翻译、自动滚动时避免越积越多）
         if (writeQueue.size > 2 || writeInFlight && writeQueue.isNotEmpty()) { flushWhenIdle = true; return }
@@ -1479,7 +1594,7 @@ class NimoClient(private val context: Context, private val listener: NimoListene
     }
 
     private fun sendFrame(frame: ByteArray) {
-        if (tx == null) return
+        if (userDrop || tx == null) return
         writeQueue.addLast(frame)
         drainWrites()
     }
@@ -1503,6 +1618,11 @@ class NimoClient(private val context: Context, private val listener: NimoListene
             writeInFlight = false
         }
         val bytes = writeQueue.removeFirstOrNull() ?: run {
+            if (dropAfterWrites && gattOps.isEmpty()) {
+                dropAfterWrites = false
+                beginRadioDrop()
+                return
+            }
             if (imageSendStart > 0) {
                 imageCosts.addLast(System.currentTimeMillis() - imageSendStart)
                 while (imageCosts.size > 6) imageCosts.removeFirst()

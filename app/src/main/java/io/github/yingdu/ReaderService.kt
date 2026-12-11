@@ -2267,11 +2267,11 @@ class ReaderService : Service(), NimoListener, AppHost {
     /** 上一版节电临时打开过息屏：连上后还回用户自己的开关。null = 不用还。 */
     private var restoreDisplayOff: Boolean? = null
 
-    private fun endLink() {
+    private fun endLink(announce: Boolean = true) {
         val off = restoreDisplayOff
         restoreDisplayOff = null
-        if (off != null && linkState == LinkState.READY) client.disconnect(displayOff = off)
-        else client.disconnect()
+        if (off != null && linkState == LinkState.READY) client.disconnect(displayOff = off, announce = announce)
+        else client.disconnect(announce = announce)
     }
 
     /** 通知来了但没连着：有的手机要等界面到前台才肯连。通知服务可以拉起一个看不见的界面。 */
@@ -2325,7 +2325,7 @@ class ReaderService : Service(), NimoListener, AppHost {
         stopAutoFlip()
         client.quitCurrent()
         main.postDelayed({
-            endLink()
+            endLink(announce = false)
             log("已断开，眼镜交给官方 app 使用")
         }, 300)
     }
