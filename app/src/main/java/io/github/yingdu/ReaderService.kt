@@ -202,11 +202,12 @@ class ReaderService : Service(), NimoListener, AppHost {
         get() = prefs.getBoolean("textFallback", true)
         set(v) { prefs.edit().putBoolean("textFallback", v).apply(); pushPage() }
     private val glyphFallback by lazy { GlyphFallback(runCatching { assets.open("follow/simplify.txt").bufferedReader().readText() }.getOrDefault("")) }
-    private fun glassesText(s: String) = if (textFallback) glyphFallback.apply(s) else s
+    /** 先统一整理（互换漢字、看不见的字符，见 TextClean），再补缺字。 */
+    private fun glassesText(s: String) = TextClean.clean(s).let { if (textFallback) glyphFallback.apply(it) else it }
     /** 手机通知、阅读、讲稿：繁体换成简体。眼镜字库有的繁体也不齐（義能显示，惡、從不能），所以阅读和讲稿整段换。 */
     private val notifySimplify by lazy { GlyphFallback(runCatching { assets.open("follow/t2s.txt").bufferedReader().readText() }.getOrDefault("")) }
     /** 先补日文缺字（駅→驛），再把繁体换成简体（驛→驿、惡→恶、從→从）。 */
-    private fun readingText(s: String) = if (textFallback) notifySimplify.apply(glyphFallback.apply(s)) else s
+    private fun readingText(s: String) = TextClean.clean(s).let { if (textFallback) notifySimplify.apply(glyphFallback.apply(it)) else it }
 
     var showProgress: Boolean
         get() = prefs.getBoolean("showProgress", false)
