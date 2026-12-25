@@ -269,8 +269,11 @@ object NotifySlots {
 object NotifyDedup {
     /** 记录保留多久（只为控制内存，判断重复靠时间戳）。 */
     const val KEEP_MS = 10 * 60_000L
+    /** 较长通知（≥ 20 字）在这么久内内容完全一样，就算 app 改了时间戳重发也当重复（如 Muse 每十几秒刷新同一条）。 */
+    const val SAME_LONG_MS = 2 * 60_000L
     private val lastByKey = LinkedHashMap<String, String>()
     private val seen = LinkedHashMap<String, Long>()
+    private val recentLong = LinkedHashMap<String, Long>()
 
     @Synchronized fun sameAsLast(key: String, sig: String) = lastByKey[key] == sig
     @Synchronized fun remember(key: String, sig: String) {
@@ -290,12 +293,21 @@ object NotifyDedup {
         while (it.hasNext()) if (now - it.next().value > KEEP_MS) it.remove()
         val k = messageKey(pkg, body, stamp)
         if (seen.containsKey(k)) return true
+        val b = body.replace(Regex("^\\[\\d+条]\\s*"), "").trim()
+        if (b.length >= 20) {
+            val lit = recentLong.entries.iterator()
+            while (lit.hasNext()) if (now - lit.next().value > SAME_LONG_MS) lit.remove()
+            val lk = "$pkg|$b"
+            if (recentLong.containsKey(lk)) return true
+            recentLong[lk] = now
+            while (recentLong.size > 200) recentLong.remove(recentLong.keys.first())
+        }
         seen[k] = now
         while (seen.size > 500) seen.remove(seen.keys.first())
         return false
     }
 
-    @Synchronized fun clear() { lastByKey.clear(); seen.clear() }
+    @Synchronized fun clear() { lastByKey.clear(); seen.clear(); recentLong.clear() }
 }
 
 /** 从通知里挑出"这条消息"的正文。纯 Kotlin，有单元测试。 */

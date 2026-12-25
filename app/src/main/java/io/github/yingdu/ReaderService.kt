@@ -2984,7 +2984,8 @@ class ReaderService : Service(), NimoListener, AppHost {
             onPhoneNotification(appS, titleS, textS, litMs0, fit, pkg)
             return
         }
-        val litMs = if (litMs0 > 0) litMs0 else notifySeconds * 1000L
+        val bodyLen = text.ifEmpty { title }.length
+        val litMs = if (litMs0 > 0) litMs0 else if (bodyLen <= 10) 5_000L else 10_000L
         if (quietWhileReading && (prompting || assistOnGlasses || chatOnGlasses)) {
             log((when {
                 prompting -> "提词中"
@@ -3136,11 +3137,12 @@ class ReaderService : Service(), NimoListener, AppHost {
             if (fromOff || client.enteredAppId() == null) client.reopenBeforeNextContent()
             client.whenNextContentShown {
                 if (notifyLit && id == notifySerial) {
-                    main.removeCallbacks(reOffAfterNotify); main.postDelayed(reOffAfterNotify, notifyDelay(litMs))
+                    // 关屏画成图时，发完图再开屏本身要 1.5～2 秒，补进停留时间里免得刚亮就灭
+                    main.removeCallbacks(reOffAfterNotify); main.postDelayed(reOffAfterNotify, notifyDelay(litMs + 2_000L))
                     main.postDelayed({ if (notifyLit && id == notifySerial) client.screenOff(false) }, 800)   // 保险：再发一次开屏
                 }
             }
-            main.postDelayed(reOffAfterNotify, notifyDelay(litMs) + 6_000)     // 保险：图没发出去也不会一直亮着
+            main.postDelayed(reOffAfterNotify, notifyDelay(litMs + 2_000L) + 6_000)     // 保险：图没发出去也不会一直亮着
             client.showImage(DashboardImage.toGlasses(img), DashboardImage.W, DashboardImage.H)
             lastPushedDash = ""
             how = "关屏时 · 画成图"
