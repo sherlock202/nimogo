@@ -5241,7 +5241,7 @@ class MainActivity : Activity(), ReaderService.UiListener {
             setPadding(dp(14), dp(10), dp(14), dp(10))
             addView(text("通知停留多久（按右镜腿立即关掉）", 13.5f))
             addView(notifySeg.root, lp(top = 6))
-            addView(hint("看板、图片显示的阅读上，通知由 NimoGo 画出来，按这里的时间停留；提词器文字和官方主界面上用眼镜自带的弹窗，停多久由眼镜决定、也关不掉。"), lp(top = 6))
+            addView(hint("看板、图片显示的阅读上，通知由 NimoGo 画出来，按这里的时间停留；提词器文字和官方主界面上用眼镜自带的弹窗，到这里的时间后会自动顶掉，右单击也能关掉。连续来的通知最多盖 30 秒，后来的只更新内容、不再往后延。"), lp(top = 6))
         })
         top.addRow(Row("发送一条测试通知", chevron = true) {
             service?.onPhoneNotification("NimoGo", "测试", "这是一条测试通知，看到就说明通知弹窗可以用了。")

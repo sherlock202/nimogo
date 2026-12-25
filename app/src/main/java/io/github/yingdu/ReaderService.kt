@@ -45,6 +45,8 @@ class ReaderService : Service(), NimoListener, AppHost {
         const val HIDE_SCREEN_OFF = 1
         /** 关屏收起时来通知：从屏幕亮起算，亮多久再关回去。 */
         const val NOTIFY_LIT_MS = 5_000L
+        /** 连续通知最多盖这么久：后来每条只更新内容，不再把总时长往后延（否则活跃群聊里弹窗永远不关）。 */
+        const val NOTIFY_MAX_TOTAL_MS = 30_000L
         const val OFFLINE_MAX = 5
         private const val DAY_MS = 24 * 3600_000L
         /** 关屏收起时，眼镜上待机的第一屏多久检查一次要不要更新。 */
@@ -1481,6 +1483,7 @@ class ReaderService : Service(), NimoListener, AppHost {
         headHidden = true
         notifyLit = false; main.removeCallbacks(reOffAfterNotify); restoreHeadUp()
         notifyOver = false; main.removeCallbacks(endNotifyOver)
+        notifyNative = false; main.removeCallbacks(endNotifyNative); clearNotifyWindow()
         if (keepScreen || dashHideMode == HIDE_HOME) {
             // 退回主界面，屏幕保持亮着。到时间收起走这里：关屏的话，下一次点镜腿会把看板亮回来，开不了语音菜单。
             // 刚退出时眼镜会顺手报一次「主界面被点亮」，quitHomeAt 用来忽略那一次，避免看板马上又出现。
@@ -1570,6 +1573,7 @@ class ReaderService : Service(), NimoListener, AppHost {
         val lit = notifyLit
         if (lit) log("叫回看板：正在显示的通知被看板替换")
         notifyLit = false; main.removeCallbacks(reOffAfterNotify); restoreHeadUp()
+        notifyNative = false; main.removeCallbacks(endNotifyNative); clearNotifyWindow()
         main.removeCallbacks(standbyRefresh)
         dashPage = 0
         if ((screenOffByUs || lit) && standbyKey != null && standbyKey == lastPushedDash &&
@@ -2086,7 +2090,7 @@ class ReaderService : Service(), NimoListener, AppHost {
         // 通知正盖在看板上：自动刷新（股价每秒、时钟……）先不发，免得把通知冲掉；用户主动翻屏、叫回看板就结束通知
         if (notifyOver) {
             if (!force) { notifyUi(); return }
-            notifyOver = false; main.removeCallbacks(endNotifyOver)
+            notifyOver = false; main.removeCallbacks(endNotifyOver); clearNotifyWindow()
         }
         val (status, body) = dashboardPreview()
         val key = dashKey(status, body)
@@ -2911,7 +2915,7 @@ class ReaderService : Service(), NimoListener, AppHost {
         }
         val page = currentPage() ?: run { notifyUi(); return }
         glassesPaused = false
-        if (notifyOverReader) { notifyOverReader = false; main.removeCallbacks(endNotifyOverReader) }   // 翻页了：通知被这一页盖掉
+        if (notifyOverReader) { notifyOverReader = false; main.removeCallbacks(endNotifyOverReader); clearNotifyWindow() }   // 翻页了：通知被这一页盖掉
         bookUri?.let { prefs.edit().putInt("pos:$it", page.start).apply() }
         val mark = followMark()
         if (followOn) followLog.d("显示", "顶部第 $topLine 行，标记 ${mark?.let { "第 ${it.row + 1} 行前 ${it.col} 字" } ?: "无"}，" +
@@ -3020,10 +3024,16 @@ class ReaderService : Service(), NimoListener, AppHost {
                 notifyOver = true
                 main.removeCallbacks(endNotifyOver)
                 client.sendNotification(t, text, icon)
-                main.postDelayed(endNotifyOver, litMs)
+                main.postDelayed(endNotifyOver, notifyDelay(litMs))
                 how = "看板上 · 看板暂停刷新 ${litMs / 1000} 秒"
             }
-            else -> { client.sendNotification(t, text, icon); how = "直接弹" }
+            else -> {
+                client.sendNotification(t, text, icon)
+                notifyNative = true
+                main.removeCallbacks(endNotifyNative)
+                main.postDelayed(endNotifyNative, notifyDelay(litMs))
+                how = "直接弹"
+            }
         }
         log("通知：$t（$how）")
     }
@@ -3061,9 +3071,9 @@ class ReaderService : Service(), NimoListener, AppHost {
             notifyOver = true
             main.removeCallbacks(endNotifyOver)
             client.whenNextContentShown {
-                if (notifyOver && id == notifySerial) { main.removeCallbacks(endNotifyOver); main.postDelayed(endNotifyOver, litMs) }
+                if (notifyOver && id == notifySerial) { main.removeCallbacks(endNotifyOver); main.postDelayed(endNotifyOver, notifyDelay(litMs)) }
             }
-            main.postDelayed(endNotifyOver, litMs + 6_000)
+            main.postDelayed(endNotifyOver, notifyDelay(litMs) + 6_000)
             client.showImage(DashboardImage.toGlasses(img), DashboardImage.W, DashboardImage.H)
             lastPushedDash = ""
             how = "看板上 · 画成图"
@@ -3073,9 +3083,9 @@ class ReaderService : Service(), NimoListener, AppHost {
             notifyOverReader = true
             main.removeCallbacks(endNotifyOverReader)
             client.whenNextContentShown {
-                if (notifyOverReader && id == notifySerial) { main.removeCallbacks(endNotifyOverReader); main.postDelayed(endNotifyOverReader, litMs) }
+                if (notifyOverReader && id == notifySerial) { main.removeCallbacks(endNotifyOverReader); main.postDelayed(endNotifyOverReader, notifyDelay(litMs)) }
             }
-            main.postDelayed(endNotifyOverReader, litMs + 6_000)
+            main.postDelayed(endNotifyOverReader, notifyDelay(litMs) + 6_000)
             client.showImage(DashboardImage.toGlasses(img), DashboardImage.W, DashboardImage.H)
             how = "阅读上 · 画成图"
         } else if (!fit && custom == null && (screenOffByUs || notifyLit) && client.enteredAppId() == NimoProtocol.APP_ID_NAV && !client.reopenPending) {
@@ -3088,12 +3098,12 @@ class ReaderService : Service(), NimoListener, AppHost {
             val show = Runnable {
                 if (notifyLit && id == notifySerial) {
                     client.sendNotification(t, popupText)
-                    main.removeCallbacks(reOffAfterNotify); main.postDelayed(reOffAfterNotify, litMs)
+                    main.removeCallbacks(reOffAfterNotify); main.postDelayed(reOffAfterNotify, notifyDelay(litMs))
                 }
             }
             // 眼镜确认开屏后，屏幕还要 1～2 秒才真正亮起，太早发弹窗会丢（v3.7 实测），所以确认后再等 1.5 秒
             if (fromOff) client.screenOnThen { main.postDelayed(show, 1_500) } else show.run()
-            main.postDelayed(reOffAfterNotify, litMs + 6_000)     // 保险：弹窗没发出去也不会一直亮着
+            main.postDelayed(reOffAfterNotify, notifyDelay(litMs) + 6_000)     // 保险：弹窗没发出去也不会一直亮着
             how = "关屏时 · 标准弹窗"
         } else if (screenOffByUs && client.enteredAppId() == NimoProtocol.APP_ID_NAV && !client.reopenPending) {
             // 看板关屏收起、页面还开着：和抬头叫回看板走同一条路——不重开页面、不改抬头显示，
@@ -3106,11 +3116,11 @@ class ReaderService : Service(), NimoListener, AppHost {
             client.whenNextContentShown {
                 if (notifyLit && id == notifySerial) {
                     client.screenOnUrgent()
-                    main.removeCallbacks(reOffAfterNotify); main.postDelayed(reOffAfterNotify, litMs)
+                    main.removeCallbacks(reOffAfterNotify); main.postDelayed(reOffAfterNotify, notifyDelay(litMs))
                     main.postDelayed({ if (notifyLit && id == notifySerial) client.screenOnUrgent() }, 1_500)   // 保险：再开一次
                 }
             }
-            main.postDelayed(reOffAfterNotify, litMs + 6_000)     // 保险：图没发出去也不会一直亮着
+            main.postDelayed(reOffAfterNotify, notifyDelay(litMs) + 6_000)     // 保险：图没发出去也不会一直亮着
             client.showImage(DashboardImage.toGlasses(img), DashboardImage.W, DashboardImage.H)
             lastPushedDash = ""
             how = "关屏时 · 发进开着的页面再开屏"
@@ -3126,25 +3136,45 @@ class ReaderService : Service(), NimoListener, AppHost {
             if (fromOff || client.enteredAppId() == null) client.reopenBeforeNextContent()
             client.whenNextContentShown {
                 if (notifyLit && id == notifySerial) {
-                    main.removeCallbacks(reOffAfterNotify); main.postDelayed(reOffAfterNotify, litMs)
+                    main.removeCallbacks(reOffAfterNotify); main.postDelayed(reOffAfterNotify, notifyDelay(litMs))
                     main.postDelayed({ if (notifyLit && id == notifySerial) client.screenOff(false) }, 800)   // 保险：再发一次开屏
                 }
             }
-            main.postDelayed(reOffAfterNotify, litMs + 6_000)     // 保险：图没发出去也不会一直亮着
+            main.postDelayed(reOffAfterNotify, notifyDelay(litMs) + 6_000)     // 保险：图没发出去也不会一直亮着
             client.showImage(DashboardImage.toGlasses(img), DashboardImage.W, DashboardImage.H)
             lastPushedDash = ""
             how = "关屏时 · 画成图"
-        } else { client.sendNotification(t, popupText); how = "直接弹" }
+        } else {
+            client.sendNotification(t, popupText)
+            notifyNative = true
+            main.removeCallbacks(endNotifyNative)
+            main.postDelayed(endNotifyNative, notifyDelay(litMs))
+            how = "直接弹"
+        }
         log("通知：$t（$how）")
     }
 
     private var notifySerial = 0
+
+    /** 连续通知的总窗口起点（uptime）：后来到的只更新内容，不把总时长无限往后延。 */
+    private var notifyWindowStart = 0L
+
+    /** 这次通知还亮多久：最多到窗口起点 + [NOTIFY_MAX_TOTAL_MS] 为止（至少 1 秒）。 */
+    private fun notifyDelay(litMs: Long): Long {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (notifyWindowStart == 0L || now - notifyWindowStart > NOTIFY_MAX_TOTAL_MS) notifyWindowStart = now
+        val deadline = minOf(now + litMs, notifyWindowStart + NOTIFY_MAX_TOTAL_MS)
+        return (deadline - now).coerceAtLeast(1_000L)
+    }
+
+    private fun clearNotifyWindow() { notifyWindowStart = 0L }
 
     /** 通知正画在看板上（看板亮着时来的通知）：这几秒里看板不自动刷新，显示完恢复。 */
     private var notifyOver = false
     private val endNotifyOver = Runnable {
         if (!notifyOver) return@Runnable
         notifyOver = false
+        clearNotifyWindow()
         log("通知显示完，回到看板")
         if (appMode == AppMode.DASHBOARD && !glassesPaused && linkState == LinkState.READY) pushDashboard(force = false, restartTimers = false)
     }
@@ -3154,15 +3184,36 @@ class ReaderService : Service(), NimoListener, AppHost {
     private val endNotifyOverReader = Runnable {
         if (!notifyOverReader) return@Runnable
         notifyOverReader = false
+        clearNotifyWindow()
         log("通知显示完，回到阅读")
         if (appMode == AppMode.READER && !glassesPaused && linkState == LinkState.READY) pushPage()
     }
 
-    /** 按右镜腿：关掉正显示着的通知（NimoGo 画的；眼镜自带的弹窗关不掉）。关掉了返回 true。 */
+    /** 眼镜自带弹窗（直接弹）：显示多久由眼镜决定，但手机这边到点重发当前页把它顶掉，不让它一直挂着。 */
+    private var notifyNative = false
+    private val endNotifyNative = Runnable {
+        if (!notifyNative) return@Runnable
+        notifyNative = false
+        clearNotifyWindow()
+        log("通知显示完（眼镜自带弹窗）")
+        if (linkState != LinkState.READY) return@Runnable
+        if (glassesPaused) {
+            // 收起状态下弹的：先关屏再退掉临时页面（不然退出时主界面会闪一下）
+            screenOffByUs = true; client.screenOff(true)
+            client.quitCurrent()
+            if (appMode == AppMode.DASHBOARD) main.postDelayed(standbyRefresh, 300)
+        } else {
+            // 正在显示的内容不受影响：重发一遍当前页，弹窗就盖不住了
+            pushPage()
+        }
+    }
+
+    /** 按右镜腿：关掉正显示着的通知（NimoGo 画的，或还没到期的眼镜自带弹窗）。关掉了返回 true。 */
     private fun dismissNotification(): Boolean {
         when {
             notifyOver -> { log("右镜腿：关掉通知"); main.removeCallbacks(endNotifyOver); endNotifyOver.run() }
             notifyOverReader -> { log("右镜腿：关掉通知"); main.removeCallbacks(endNotifyOverReader); endNotifyOverReader.run() }
+            notifyNative -> { log("右镜腿：关掉通知"); main.removeCallbacks(endNotifyNative); endNotifyNative.run() }
             notifyLit -> { log("右镜腿：关掉通知"); main.removeCallbacks(reOffAfterNotify); reOffAfterNotify.run() }
             else -> return false
         }
@@ -3174,11 +3225,22 @@ class ReaderService : Service(), NimoListener, AppHost {
     private val reOffAfterNotify = Runnable {
         if (!notifyLit) return@Runnable
         notifyLit = false
+        clearNotifyWindow()
         log("通知显示完")
-        if (appMode == AppMode.DASHBOARD && glassesPaused && headHidden && linkState == LinkState.READY &&
-            (dashHideMode == HIDE_SCREEN_OFF || client.enteredAppId() == NimoProtocol.APP_ID_NAV)) {
-            screenOffByUs = true; client.screenOff(true)
-            main.postDelayed(standbyRefresh, 300)
+        when {
+            appMode == AppMode.DASHBOARD && glassesPaused && headHidden && linkState == LinkState.READY &&
+                (dashHideMode == HIDE_SCREEN_OFF || client.enteredAppId() == NimoProtocol.APP_ID_NAV) -> {
+                screenOffByUs = true; client.screenOff(true)
+                main.postDelayed(standbyRefresh, 300)
+            }
+            linkState == LinkState.READY && glassesPaused -> {
+                // 阅读已退出/被收起时画成图弹的通知：到时先关屏再退掉临时页面，
+                // 不能只恢复抬头显示——那样通知图会一直亮在屏上，直到下次长按。
+                screenOffByUs = true; client.screenOff(true)
+                client.quitCurrent()
+            }
+            linkState == LinkState.READY && appMode == AppMode.READER -> pushPage()
+            linkState == LinkState.READY && appMode == AppMode.DASHBOARD -> pushDashboard(force = false, restartTimers = false)
         }
         restoreHeadUp()
     }
@@ -3524,7 +3586,7 @@ class ReaderService : Service(), NimoListener, AppHost {
 
     override fun onLinkState(state: LinkState) {
         linkState = state
-        if (state == LinkState.DISCONNECTED) { memEngine.onGlassesLost(); headUpSuspended = false; notifyLit = false; autoBrightFilter.reset() }
+        if (state == LinkState.DISCONNECTED) { memEngine.onGlassesLost(); headUpSuspended = false; notifyLit = false; notifyNative = false; main.removeCallbacks(endNotifyNative); clearNotifyWindow(); autoBrightFilter.reset() }
         if (state == LinkState.READY && memEnabled && !memEngine.running) main.postDelayed({ memStartIfEnabled() }, 3_000)
         if (state == LinkState.READY) {
             restoreDisplayOff?.let { off ->
